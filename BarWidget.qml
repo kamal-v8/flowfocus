@@ -1,203 +1,353 @@
 import QtQuick
+import QtMultimedia
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
-import "Model.js" as Model
+import "TimerModel.js" as Model
 
-// FocusFlow bar widget.
-//
-// Idle: shows a tomato icon only — clean and minimal.
-// Running: shows a progress ring around the icon + countdown text.
-// The popup panel (Panel.qml) holds the full timer controls and task list.
-//
-// State is persisted to ~/.local/state/omarchy/focusflow.json via FileView.
-// The FileView reads on load; every mutation calls saveState() which writes
-// the full JSON atomically.
+// FocusFlow v2 bar widget — lean Pomodoro timer with zero-spawn tick audio,
+// deadline-accurate countdown, horizontal & vertical bar layouts, and lazy popup.
 BarWidget {
   id: root
-  moduleName: "flowfocus"
+  moduleName: "focusflow-v2"
 
   // ---- Paths ----
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
-  readonly property string statePath: stateHome + "/omarchy/focusflow.json"
+  readonly property string statePath: stateHome + "/omarchy/focusflow-v2.json"
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace("file://", "").replace(/\/+$/, "")
 
-  // ---- State ----
-  property var state: Model.defaultState()
+  // ---- Canonical state & flat reactive properties ----
+  property var modelState: Model.defaultState()
   property bool loaded: false
 
-  // ---- Derived timer values ----
-  readonly property var timer: state.timer
-  readonly property var ffSettings: state.settings
-  readonly property bool isRunning: timer.status === Model.STATUS_RUNNING
-  readonly property bool isPaused: timer.status === Model.STATUS_PAUSED
-  readonly property bool isStopped: timer.status === Model.STATUS_STOPPED
-  readonly property string phase: timer.phase
-  readonly property int remainingSec: timer.remainingSec
-  readonly property real timerProgress: Model.progress(state)
-  // Theme-safe: never Color.muted (near-invisible on light themes like rose-pine).
-  readonly property color dimText: Qt.darker(Color.foreground, 1.4)
-  readonly property color phaseColor: Model.phaseColor(phase, Color.accent, dimText, Color.urgent)
+  property string phase: Model.PHASE_WORK
+  property string timerStatus: Model.STATUS_STOPPED
+  property int remainingSec: 1500
+  property int phaseDurationSec: 1500
+  property real deadlineMs: 0
+  property int completedWorkPhases: 0
+  property int todaySessions: 0
+  property int todayFocusSec: 0
+  property var cfg: Model.defaultSettings()
+
+  readonly property bool isRunning: timerStatus === Model.STATUS_RUNNING
+  readonly property bool isPaused: timerStatus === Model.STATUS_PAUSED
+  readonly property bool isStopped: timerStatus === Model.STATUS_STOPPED
+  readonly property real timerProgress: Model.progress(phaseDurationSec, remainingSec)
   readonly property string displayText: Model.formatTime(remainingSec)
-  readonly property var activeTask: {
-    var id = timer.activeTaskId
-    if (!id) return null
-    for (var i = 0; i < state.tasks.length; i++) {
-      if (state.tasks[i].id === id) return state.tasks[i]
-    }
-    return null
+  readonly property string minutesText: {
+    var sec = Math.max(0, Math.floor(remainingSec))
+    var m = Math.floor(sec / 60)
+    return (m < 10 ? "0" : "") + m
+  }
+  readonly property string secondsText: {
+    var s = Math.max(0, Math.floor(remainingSec)) % 60
+    return (s < 10 ? "0" : "") + s
+  }
+  readonly property string phaseTitle: Model.phaseLabel(phase)
+  readonly property color dimText: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.62)
+  readonly property color phaseColor: phase === Model.PHASE_WORK
+    ? Commons.Color.accent
+    : (phase === Model.PHASE_LONG_BREAK ? Commons.Color.urgent : Commons.Color.foreground)
+
+  function syncPropertiesFromModel() {
+    var s = root.modelState
+    root.phase = s.timer.phase
+    root.timerStatus = s.timer.status
+    root.remainingSec = s.timer.remainingSec
+    root.phaseDurationSec = s.timer.phaseDurationSec
+    root.deadlineMs = s.timer.deadlineMs
+    root.completedWorkPhases = s.timer.completedWorkPhases
+    root.todaySessions = s.stats.completedSessions
+    root.todayFocusSec = s.stats.focusSec
+    root.cfg = Object.assign({}, s.settings)
   }
 
-  // ---- Persistence ----
+  // ---- Persistence (writes ONLY on transitions & settings changes) ----
+  property string _lastSerialized: ""
+
   FileView {
     id: stateFile
     path: root.statePath
     watchChanges: true
-    // NOTE: atomicWrites must stay OFF — atomic rename swaps the inode and
-    // permanently detaches inotify watchers (frozen display + lost updates).
     atomicWrites: false
     printErrors: false
     onLoaded: {
-      // Never resume into running at load: freeze where the user stopped so
-      // a reboot can't fire a stale alarm or autostart a phase unattended.
-      root.state = Model.settleLoadedTimer(Model.parse(text()))
+      root.modelState = Model.settleLoadedState(Model.parse(text()))
       root.loaded = true
-      root.syncSettingsFromShellJson()
+      root.syncSettingsFromShellJson(false)
+      root.syncPropertiesFromModel()
       root.saveState()
-      root.applyTickState()
+      root.scheduleNextTick()
     }
     onTextChanged: {
-      // External writer (overlay) changed the file — adopt it so the next
-      // tick or action never clobbers it. Own saves re-parse harmlessly.
-      // parseOrNull: torn writes are ignored, never adopted.
-      if (root.loaded) {
-        var ext = Model.parseOrNull(text())
-        if (ext) root.state = ext
-      }
+      if (!root.loaded) return
+      var raw = text()
+      if (!raw || raw === root._lastSerialized) return
+      root._lastSerialized = raw
+      root.modelState = Model.parse(raw)
+      root.syncPropertiesFromModel()
+      root.scheduleNextTick()
     }
-    // Per the FileView contract, watched content only refreshes via
-    // reload() — without this, text() serves the load-time snapshot forever.
     onFileChanged: reload()
   }
 
   function saveState() {
     if (!root.loaded) return
-    stateFile.setText(Model.serialize(root.state))
+    var out = Model.serialize(root.modelState)
+    root._lastSerialized = out
+    stateFile.setText(out)
   }
 
-  // Pull shell.json inline settings (workSec etc.) into state.settings so
-  // the panel reflects what the user configured in the bar settings UI.
-  function syncSettingsFromShellJson() {
-    var s = root.state.settings
-    var keys = ["workSec", "shortBreakSec", "longBreakSec", "longBreakInterval",
-                "tickEnabled", "tickVolume", "alarmEnabled", "alarmVolume", "soundMuted", "kanbanMode", "todoEnabled", "kanbanEnabled", "showPomodoros", "autoStartBreaks",
-                "autoStartWork", "notificationsEnabled", "obsidianEnabled", "obsidianVaultPath"]
+  function commitMutation() {
+    root.syncPropertiesFromModel()
+    root.saveState()
+    root.scheduleNextTick()
+  }
+
+  function syncSettingsFromShellJson(commitAfter) {
+    var s = root.modelState.settings
+    var allKeys = [
+      "workSec", "shortBreakSec", "longBreakSec", "longBreakInterval",
+      "tickVolume", "alarmVolume",
+      "tickEnabled", "alarmEnabled", "soundMuted",
+      "autoStartBreaks", "autoStartWork", "continueOnPhaseSwitch", "notificationsEnabled",
+      "showBarRing", "showBarTimeWhenIdle", "showPresets", "showDialDetails", "showSessionStats"
+    ]
     var changed = false
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i]
-      var val = root.setting(key, undefined)
-      if (val === undefined || val === null) continue
-      // coerce numeric types from shell.json schema (int/real may come as number or string)
-      if (["workSec","shortBreakSec","longBreakSec","longBreakInterval"].indexOf(key) !== -1) val = Math.floor(Number(val))
-      if (key === "tickVolume" || key === "alarmVolume") val = Number(val)
-      if (["tickEnabled","alarmEnabled","soundMuted","kanbanMode","todoEnabled","kanbanEnabled","showPomodoros","autoStartBreaks","autoStartWork","notificationsEnabled","obsidianEnabled"].indexOf(key) !== -1) val = !!val
-      if (key === "obsidianVaultPath") {
-        val = String(val || "")
-        // An empty shell.json default must not wipe a path typed in the
-        // panel — otherwise every settings sync / shell restart resets the
-        // manually entered vault path back to "". shell.json still wins
-        // whenever it actually holds a non-empty value.
-        if (val === "" && s[key] !== "") continue
-      }
-      if (s[key] !== val) {
-        s[key] = val
+
+    for (var i = 0; i < allKeys.length; i++) {
+      var key = allKeys[i]
+      var rawVal = root.setting(key, undefined)
+      if (rawVal === undefined || rawVal === null) continue
+      var candidate = Object.assign({}, s)
+      candidate[key] = rawVal
+      var clean = Model.sanitizeSettings(candidate)
+      if (s[key] !== clean[key]) {
+        s[key] = clean[key]
         changed = true
       }
     }
+
     if (changed) {
-      if (root.isStopped) {
-        root.state.timer.remainingSec = Model.phaseDurationSec(root.phase, s)
-        root.state.timer.phaseDurationSec = root.state.timer.remainingSec
+      if (root.modelState.timer.status === Model.STATUS_STOPPED) {
+        var dur = Model.phaseDurationSec(root.modelState.timer.phase, s)
+        root.modelState.timer.remainingSec = dur
+        root.modelState.timer.phaseDurationSec = dur
       }
-      root.saveState()
-      root.applyTickState()
+      if (commitAfter !== false) root.commitMutation()
     }
   }
 
-  // ---- Timer ticking ----
-  // alarm.wav is 30s long. While it plays we mute ticks, otherwise in
-  // continuous mode the next phase's tick.wav overlaps the alarm.
+  // ---- Zero-spawn audio engine (SoundEffect + pw-play fallback) ----
+  SoundEffect {
+    id: tickSfx
+    source: Qt.resolvedUrl("sounds/tick.wav")
+    volume: root.cfg.tickVolume !== undefined ? root.cfg.tickVolume : 0.35
+  }
+
+  SoundEffect {
+    id: alarmSfx
+    source: Qt.resolvedUrl("sounds/alarm.wav")
+    volume: root.cfg.alarmVolume !== undefined ? root.cfg.alarmVolume : 0.6
+  }
+
+  function playTickAudio() {
+    var vol = root.cfg.tickVolume !== undefined ? root.cfg.tickVolume : 0.35
+    if (vol <= 0) return
+    if (tickSfx.status !== SoundEffect.Error) {
+      if (tickSfx.playing) tickSfx.stop()
+      tickSfx.volume = vol
+      tickSfx.play()
+    } else if (root.pluginDir) {
+      Quickshell.execDetached(["/usr/bin/pw-play", "--volume", String(vol), root.pluginDir + "/sounds/tick.ogg"])
+    }
+  }
+
+  function playAlarmAudio(vol) {
+    var v = Math.max(0, Math.min(1, Number(vol) || 0.6))
+    if (v <= 0) return
+    if (alarmSfx.status !== SoundEffect.Error) {
+      alarmSfx.volume = v
+      alarmSfx.play()
+    } else if (root.pluginDir) {
+      Quickshell.execDetached(["/usr/bin/pw-play", "--volume", String(v), root.pluginDir + "/sounds/alarm.ogg"])
+    }
+  }
+
+  function testTickAudio() {
+    if (root.cfg.soundMuted) return
+    root.playTickAudio()
+  }
+
+  function testAlarmAudio() {
+    if (root.cfg.soundMuted) return
+    root.playAlarmAudio(root.cfg.alarmVolume !== undefined ? root.cfg.alarmVolume : 0.6)
+  }
+
+  function stopAllAudio() {
+    if (tickSfx.playing) tickSfx.stop()
+    if (alarmSfx.playing) alarmSfx.stop()
+    if (root.pluginDir) {
+      var base = root.pluginDir.split("/").pop() || "focusflow"
+      Quickshell.execDetached(["/usr/bin/pkill", "-f", base.replace(/[^a-zA-Z0-9_-]/g, "_") + "/sounds"])
+    }
+  }
+
+  function sendPhaseNotification(finishedLabel, nextLabel, autoStarted) {
+    if (!root.cfg.notificationsEnabled) return
+    var omarchyPath = Quickshell.env("OMARCHY_PATH") || ""
+    var headline = finishedLabel + " complete"
+    if (omarchyPath) {
+      var bin = omarchyPath + "/bin/omarchy-notification-send"
+      var shellBin = omarchyPath + "/bin/omarchy-shell"
+      var body = autoStarted
+        ? (nextLabel + " started automatically")
+        : ("Click to start " + nextLabel)
+      var actionLabel = autoStarted ? "Open Timer" : ("Start " + nextLabel)
+      var actionCmd = autoStarted ? "open" : "start"
+      Quickshell.execDetached([
+        bin,
+        "--app-name", "FocusFlow v2",
+        "-g", "\u{F051B}",
+        "-u", "normal",
+        headline,
+        body,
+        "--action", actionLabel, shellBin, "focusflow-v2", actionCmd
+      ])
+    } else {
+      Quickshell.execDetached([
+        "/usr/bin/notify-send",
+        "--app-name", "FocusFlow v2",
+        headline,
+        autoStarted ? (nextLabel + " started") : ("Up next: " + nextLabel)
+      ])
+    }
+  }
+
+  // ---- Timer engine (phase-locked to deadline boundaries to prevent 1s drift pauses) ----
   Timer {
     id: alarmMuteTimer
-    interval: 30000
+    interval: 4500
     repeat: false
   }
 
   Timer {
     id: tickTimer
     interval: 1000
-    repeat: true
-    running: root.isRunning
+    repeat: false
+    running: false
     onTriggered: root.onTick()
   }
 
-  function onTick() {
-    // Re-read first: the overlay may have written since the last tick.
-    // parseOrNull keeps memory state on torn reads (never adopt garbage).
-    // Memory state is authoritative here: the file watch + reload keeps it
-    // fresh, and re-reading text() mid-tick risks adopting a stale snapshot.
-    var result = Model.tick(root.state)
-    var phaseEnded = result.phaseEnded
-    root.state = result.state
+  function scheduleNextTick() {
+    if (!root.isRunning || root.deadlineMs <= 0) {
+      tickTimer.stop()
+      return
+    }
+    var msLeft = root.deadlineMs - Date.now()
+    if (msLeft <= 0) {
+      tickTimer.interval = 10
+      tickTimer.restart()
+      return
+    }
+    // Fire ~30ms past the next integer-second boundary so Math.ceil never
+    // straddles .000 and repeats/skips a second after ~30s of timer jitter.
+    var currentSec = Math.ceil(msLeft / 1000)
+    var nextBoundaryMsLeft = (currentSec - 1) * 1000
+    var delay = Math.round((msLeft - nextBoundaryMsLeft) + 30)
+    tickTimer.interval = Math.max(30, Math.min(1150, delay))
+    tickTimer.restart()
+  }
 
-    if (phaseEnded) {
-      var finished = result.finishedPhase
-      var label = Model.phaseLabel(finished)
-      var next = Model.phaseLabel(root.state.timer.phase)
-      Model.sendNotification(root.state, label + " complete", "Time for " + next.toLowerCase())
-      if (root.state.settings.alarmEnabled !== false && !root.state.settings.soundMuted) {
-        alarmMuteTimer.restart()
-        Model.playCompleteSound(root.pluginDir, root.state.settings.alarmVolume)
+  function onTick() {
+    if (root.modelState.timer.status !== Model.STATUS_RUNNING) {
+      tickTimer.stop()
+      return
+    }
+    var rem = Model.remainingFromDeadline(root.modelState.timer.deadlineMs)
+    if (rem <= 0) {
+      var res = Model.completePhase(root.modelState)
+      var finishedLabel = Model.phaseLabel(res.finishedPhase)
+      var nextLabel = Model.phaseLabel(root.modelState.timer.phase)
+      var autoStarted = Model.shouldAutoStart(root.modelState)
+      if (autoStarted) {
+        Model.startTimer(root.modelState)
       }
-      if (Model.shouldAutoStart(root.state)) {
-        root.state = Model.startTimer(root.state)
-      }
-      // do NOT play tick on the same second as alarm
-    } else {
-      if (root.ffSettings.tickEnabled && !root.ffSettings.soundMuted && !alarmMuteTimer.running) {
-        Model.playTick(root.pluginDir, root.ffSettings.tickVolume)
-      }
+      root.firePhaseDone(finishedLabel, nextLabel, autoStarted)
+      alarmMuteTimer.restart()
+      root.commitMutation()
+      return
     }
 
-    root.saveState()
-    root.applyTickState()
+    if (rem !== root.remainingSec) {
+      root.remainingSec = rem
+      root.modelState.timer.remainingSec = rem
+      if (ipc.enabled && root.cfg.tickEnabled && !root.cfg.soundMuted && !alarmMuteTimer.running) {
+        root.playTickAudio()
+      }
+    }
+    root.scheduleNextTick()
   }
 
-  // Force a property refresh — QML doesn't see mutations inside the state
-  // object, so we reassign to trigger bindings.
-  function applyTickState() {
-    root.state = JSON.parse(JSON.stringify(root.state))
+  // Single-flight notification + alarm across multi-monitor widget instances.
+  property string _lastPhaseDoneKey: ""
+  function firePhaseDone(finishedLabel, nextLabel, autoStarted) {
+    var payload = ""
+    try {
+      payload = JSON.stringify({
+        key: String(finishedLabel || "Phase") + "#" + String(root.modelState.timer.completedWorkPhases),
+        finished: String(finishedLabel || "Phase"),
+        next: String(nextLabel || "Break"),
+        autoStarted: !!autoStarted,
+        alarmVolume: Number(root.modelState.settings.alarmVolume),
+        alarmEnabled: root.modelState.settings.alarmEnabled !== false,
+        soundMuted: !!root.modelState.settings.soundMuted
+      })
+    } catch (e) { payload = "" }
+    if (!payload) return
+    var omarchyPath = Quickshell.env("OMARCHY_PATH") || ""
+    if (omarchyPath) {
+      Quickshell.execDetached([omarchyPath + "/bin/omarchy-shell", "focusflow-v2", "phaseDone", payload])
+    } else {
+      root.handlePhaseDonePayload(payload)
+    }
   }
 
-  // ---- Timer controls (called from Panel.qml and IPC) ----
+  function handlePhaseDonePayload(jsonStr) {
+    var p = null
+    try { p = JSON.parse(String(jsonStr || "")) } catch (e) { return false }
+    if (!p || typeof p.finished !== "string" || typeof p.next !== "string") return false
+    var key = typeof p.key === "string" ? p.key : ""
+    if (key !== "" && key === root._lastPhaseDoneKey) return true
+    if (key !== "") root._lastPhaseDoneKey = key
+    root.sendPhaseNotification(p.finished, p.next, !!p.autoStarted)
+    if (p.alarmEnabled !== false && !p.soundMuted) {
+      alarmMuteTimer.restart()
+      root.playAlarmAudio(Number(p.alarmVolume))
+    }
+    return true
+  }
+
+  // ---- Controls ----
   function startTimer() {
-    root.state = Model.startTimer(root.state)
-    root.saveState()
-    root.applyTickState()
+    alarmMuteTimer.stop()
+    Model.startTimer(root.modelState)
+    root.commitMutation()
   }
 
   function pauseTimer() {
-    root.state = Model.pauseTimer(root.state)
-    root.saveState()
-    root.applyTickState()
+    Model.pauseTimer(root.modelState)
+    root.commitMutation()
   }
 
   function resumeTimer() {
-    root.state = Model.resumeTimer(root.state)
-    root.saveState()
-    root.applyTickState()
+    alarmMuteTimer.stop()
+    Model.resumeTimer(root.modelState)
+    root.commitMutation()
   }
 
   function toggleTimer() {
@@ -207,246 +357,109 @@ BarWidget {
   }
 
   function resetTimer() {
-    root.state = Model.resetTimer(root.state)
-    root.saveState()
-    root.applyTickState()
+    alarmMuteTimer.stop()
+    Model.resetTimer(root.modelState)
+    root.commitMutation()
   }
 
   function skipPhase() {
-    root.state = Model.skipPhase(root.state)
-    root.saveState()
-    root.applyTickState()
+    alarmMuteTimer.stop()
+    Model.skipPhase(root.modelState)
+    root.commitMutation()
   }
 
-  // Master mute — silences tick + alarm AND kills any sound already playing.
+  function setPhase(newPhase) {
+    alarmMuteTimer.stop()
+    Model.setPhase(root.modelState, newPhase)
+    root.commitMutation()
+  }
+
+  function adjustMinutes(deltaMin) {
+    var t = root.modelState.timer
+    var deltaSec = Math.floor(Number(deltaMin) || 0) * 60
+    if (deltaSec === 0) return
+    if (t.status === Model.STATUS_STOPPED) {
+      var key = t.phase === Model.PHASE_WORK ? "workSec" : (t.phase === Model.PHASE_SHORT_BREAK ? "shortBreakSec" : "longBreakSec")
+      var maxSec = t.phase === Model.PHASE_SHORT_BREAK ? 1800 : (t.phase === Model.PHASE_LONG_BREAK ? 3600 : 7200)
+      var nextVal = Math.max(60, Math.min(maxSec, root.modelState.settings[key] + deltaSec))
+      root.applySetting(key, nextVal)
+    } else if (t.status === Model.STATUS_RUNNING) {
+      var curRem = Model.remainingFromDeadline(t.deadlineMs)
+      var nextRem = Math.max(60, Math.min(7200, curRem + deltaSec))
+      t.remainingSec = nextRem
+      t.deadlineMs = Date.now() + nextRem * 1000
+      if (nextRem > t.phaseDurationSec) t.phaseDurationSec = nextRem
+      root.commitMutation()
+    } else if (t.status === Model.STATUS_PAUSED) {
+      var nextPaused = Math.max(60, Math.min(7200, t.remainingSec + deltaSec))
+      t.remainingSec = nextPaused
+      if (nextPaused > t.phaseDurationSec) t.phaseDurationSec = nextPaused
+      root.commitMutation()
+    }
+  }
+
   function toggleMute() {
-    root.state.settings.soundMuted = !root.state.settings.soundMuted
-    if (root.state.settings.soundMuted) Model.stopAllSounds(root.pluginDir)
-    root.saveState()
-    root.applyTickState()
+    root.modelState.settings.soundMuted = !root.modelState.settings.soundMuted
+    if (root.modelState.settings.soundMuted) root.stopAllAudio()
+    root.commitMutation()
   }
 
-  // ---- Task controls ----
-  function addTask(text, column) {
-    root.state = Model.addTask(root.state, text, column)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function updateTask(id, changes) {
-    root.state = Model.updateTask(root.state, id, changes)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function isNotesLinked() {
-    return root.state.settings.obsidianEnabled === true
-        && Model.expandVaultPath(root.state.settings, undefined) !== ""
-  }
-
-  function deleteTask(id) {
-    // Removes from board AND from notes (by id tag) when a vault is linked.
-    // Always attempts vault removal — grep -v is a harmless no-op when no
-    // line exists, and removeTaskFromVault bails early with no vault path.
-    var task = null
-    for (var i = 0; i < root.state.tasks.length; i++) if (root.state.tasks[i].id === id) { task = root.state.tasks[i]; break }
-    if (task) {
-      var prof = Model.getProfileById(root.state, task.profileId || "default")
-      var profName = prof ? prof.name : (task.profileId || "Default")
-      Model.removeTaskFromVault(root.pluginDir, root.state.settings, task, undefined, profName)
+  function resetTodayStats() {
+    root.modelState.stats = {
+      date: Model.localDateKey(),
+      completedSessions: 0,
+      focusSec: 0
     }
-    root.state = Model.deleteTask(root.state, id)
-    root.saveState()
-    root.applyTickState()
+    root.commitMutation()
   }
 
-  // Archive a finished (Done) task: ensure it exists in the notes file as
-  // "- [x] ..." then remove it from the kanban board WITHOUT touching the
-  // notes file. If the notes app isn't linked, falls back to a plain delete.
-  // Returns true when the board entry was removed.
-  function archiveDoneTask(id) {
-    var task = null
-    for (var j = 0; j < root.state.tasks.length; j++) if (root.state.tasks[j].id === id) { task = root.state.tasks[j]; break }
-    if (!task) return false
-    if (!isNotesLinked()) {
-      root.state = Model.deleteTask(root.state, id)
-      root.saveState()
-      root.applyTickState()
-      return true
+  function applySetting(key, value) {
+    var s = root.modelState.settings
+    if (!(key in s)) return false
+    var candidate = Object.assign({}, s)
+    candidate[key] = value
+    var clean = Model.sanitizeSettings(candidate)
+    root.modelState.settings = clean
+
+    if (root.modelState.timer.status === Model.STATUS_STOPPED) {
+      if ((key === "workSec" && root.modelState.timer.phase === Model.PHASE_WORK)
+        || (key === "shortBreakSec" && root.modelState.timer.phase === Model.PHASE_SHORT_BREAK)
+        || (key === "longBreakSec" && root.modelState.timer.phase === Model.PHASE_LONG_BREAK)) {
+        var dur = Model.phaseDurationSec(root.modelState.timer.phase, clean)
+        root.modelState.timer.remainingSec = dur
+        root.modelState.timer.phaseDurationSec = dur
+      }
     }
-    var aprof = Model.getProfileById(root.state, task.profileId || "default")
-    var aprofName = aprof ? aprof.name : (task.profileId || "Default")
-    // Force the Done appearance in the vault even if the board row drifted.
-    var snapshot = JSON.parse(JSON.stringify(task))
-    snapshot.column = "done"
-    snapshot.done = true
-    var ok = Model.appendTaskToVault(root.pluginDir, root.state.settings, snapshot, undefined, aprofName)
-    if (!ok) {
-      Model.sendNotification(root.state, "Notes folder not configured", "Set notes path in Settings")
-      return false
-    }
-    root.state = Model.deleteTask(root.state, id)
-    root.saveState()
-    root.applyTickState()
-    Model.sendNotification(root.state, "Archived ✓", task.text.slice(0, 60) + " [x] → " + aprofName)
+    root.commitMutation()
     return true
   }
 
-  function moveTask(id, column) {
-    root.state = Model.moveTask(root.state, id, column)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function moveTaskUp(id) {
-    root.state = Model.moveTaskUp(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function moveTaskDown(id) {
-    root.state = Model.moveTaskDown(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function cycleProfile(dir) {
-    root.state = Model.cycleKanbanProfile(root.state, dir)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function toggleTaskDone(id) {
-    root.state = Model.toggleTaskDone(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function setActiveTask(id) {
-    root.state = Model.setActiveTask(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function setActiveProfile(id) {
-    root.state = Model.setActiveKanbanProfile(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function createProfile(name) {
-    root.state = Model.createKanbanProfile(root.state, name)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function renameProfile(id, name) {
-    root.state = Model.renameKanbanProfile(root.state, id, name)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function deleteProfile(id) {
-    root.state = Model.deleteKanbanProfile(root.state, id)
-    root.saveState()
-    root.applyTickState()
-  }
-
-  function pushTaskToObsidian(id) {
-    var task = null
-    for (var i = 0; i < root.state.tasks.length; i++) if (root.state.tasks[i].id === id) { task = root.state.tasks[i]; break }
-    if (!task) return false
-    if (task.pushedToObsidian && task.pushedColumn === task.column) {
-      Model.sendNotification(root.state, "Already pushed", task.text.slice(0,60) + " ✓ [" + task.column + "] — click ↩ to undo")
-      return false
-    }
-    var prof = Model.getProfileById(root.state, task.profileId || "default")
-    var profName = prof ? prof.name : (task.profileId || "Default")
-    var ok = Model.appendTaskToVault(root.pluginDir, root.state.settings, task, undefined, profName)
-    if (ok) {
-      root.state = Model.markTaskPushed(root.state, id)
-      root.saveState()
-      root.applyTickState()
-      Model.sendNotification(root.state, "Pushed to notes ✓", task.text.slice(0,60) + " [" + task.column + "] → " + profName)
-    } else {
-      Model.sendNotification(root.state, "Notes folder not configured", "Set notes path in Settings")
-    }
-    return ok
-  }
-
-  function undoPushToObsidian(id) {
-    var task = null
-    for (var i = 0; i < root.state.tasks.length; i++) if (root.state.tasks[i].id === id) { task = root.state.tasks[i]; break }
-    if (!task || !task.pushedToObsidian) return false
-    var prof = Model.getProfileById(root.state, task.profileId || "default")
-    var profName = prof ? prof.name : (task.profileId || "Default")
-    var ok = Model.removeTaskFromVault(root.pluginDir, root.state.settings, task, undefined, profName)
-    if (ok) {
-      root.state = Model.clearTaskPushed(root.state, id)
-      root.saveState()
-      root.applyTickState()
-      Model.sendNotification(root.state, "Removed from notes ↩", task.text.slice(0,60))
-    }
-    return ok
-  }
-
-  function pushAllDoneToObsidian() {
-    // pushes pending tasks for active profile, per-profile file
-    var activeId = Model.getActiveProfileId(root.state)
-    var activeProf = Model.getProfileById(root.state, activeId)
-    var profName = activeProf ? activeProf.name : activeId
-    var pending = Model.tasksForProfile(root.state, activeId).filter(function(t){ return !t.pushedToObsidian || t.pushedColumn !== t.column })
-    if (pending.length === 0) {
-      var all = Model.tasksForProfile(root.state, activeId)
-      if (all.length > 0) Model.sendNotification(root.state, "All tasks already pushed ✓", "")
-      else Model.sendNotification(root.state, "Nothing to push", "No tasks")
-      return 0
-    }
-    var count = 0
-    for (var i = 0; i < pending.length; i++) {
-      if (Model.appendTaskToVault(root.pluginDir, root.state.settings, pending[i], undefined, profName)) {
-        root.state = Model.markTaskPushed(root.state, pending[i].id)
-        count++
-      }
-    }
-    root.saveState()
-    root.applyTickState()
-    if (count > 0) {
-      var dest = Model.obsidianFilePathForProfile(root.state.settings, root.state.settings.obsidianVaultPath, activeId, profName)
-      if (root.home && dest.indexOf(root.home) === 0) dest = "~" + dest.slice(root.home.length)
-      Model.sendNotification(root.state, "Pushed " + count + " tasks to notes ✓", dest)
-    }
-    return count
-  }
-
-  // ---- Popup panel ----
+  // ---- Lazy-loaded popup panel ----
+  property bool panelReady: false
+  property bool _openAfterLoad: false
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
 
   function open() {
+    if (!panelLoader.active) {
+      root._openAfterLoad = true
+      root.panelReady = true
+      return
+    }
     if (panelLoader.item) panelLoader.item.open()
   }
 
   function close() {
+    root._openAfterLoad = false
     if (panelLoader.item) panelLoader.item.close()
   }
 
   function togglePanel() {
+    if (!panelLoader.active) {
+      root._openAfterLoad = true
+      root.panelReady = true
+      return
+    }
     if (panelLoader.item) panelLoader.item.toggle()
-  }
-
-  // Left-click opens the fullscreen workspace overlay (same as SUPER+T).
-  // The quick popup stays available via `qs ipc ... call flowfocus togglePanel`.
-  function toggleOverlay() {
-    var omarchyPath = Quickshell.env("OMARCHY_PATH") || ""
-    if (!omarchyPath) return
-    var payload = "{}"
-    try {
-      var ax = button.mapToItem(button.QsWindow.window.contentItem, 0, 0).x + button.width / 2
-      var bp = (root.bar && root.bar.position) ? root.bar.position : "top"
-      var bh = button.QsWindow.window.height || 0
-      if (isFinite(ax) && isFinite(bh)) payload = JSON.stringify({anchorX: ax, barPos: bp, barH: bh})
-    } catch (e) { payload = "{}" }
-    Quickshell.execDetached([omarchyPath + "/bin/omarchy-shell", "shell", "toggle", "flowfocus", payload])
   }
 
   function injectPanel() {
@@ -459,29 +472,32 @@ BarWidget {
     if ("focusflow" in target) target.focusflow = root
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
-
   Connections {
     target: root
     function onBarChanged() { root.injectPanel() }
-    function onSettingsChanged() { if (root.loaded) root.syncSettingsFromShellJson() }
+    function onSettingsChanged() { if (root.loaded) root.syncSettingsFromShellJson(true) }
   }
 
   Loader {
     id: panelLoader
-    active: true
+    active: root.panelReady
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
       root.injectPanel()
-      Qt.callLater(root.injectPanel)
+      if (root._openAfterLoad) {
+        root._openAfterLoad = false
+        Qt.callLater(function() {
+          root.injectPanel()
+          if (panelLoader.item) panelLoader.item.open()
+        })
+      }
     }
   }
 
-  IpcHandler {
-    target: "flowfocus"
-
+  ShellIpc {
+    id: ipc
+    target: "focusflow-v2"
     function start() { root.startTimer() }
     function pause() { root.pauseTimer() }
     function resume() { root.resumeTimer() }
@@ -493,77 +509,20 @@ BarWidget {
     function show() { root.open() }
     function hide() { root.close() }
     function togglePanel() { root.togglePanel() }
-
-    // Generic mutation bridge for the fullscreen overlay (single writer stays
-    // here; the overlay reads via file watch and sends ops as one JSON arg).
-    // Returns true on success, false on unknown op / bad payload.
-    function mutate(json: string) {
-      var m = null
-      try { m = JSON.parse(String(json || "")) } catch (e) { return false }
-      if (!m || typeof m.op !== "string") return false
-      var op = m.op
-      if (op === "toggle") root.toggleTimer()
-      else if (op === "reset") root.resetTimer()
-      else if (op === "skip") root.skipPhase()
-      else if (op === "mute") root.toggleMute()
-      else if (op === "addTask") root.addTask(String(m.text || ""), String(m.column || "todo"))
-      else if (op === "toggleDone") root.toggleTaskDone(String(m.id || ""))
-      else if (op === "setActiveTask") root.setActiveTask(String(m.id || ""))
-      else if (op === "deleteTask") root.deleteTask(String(m.id || ""))
-      else if (op === "archiveTask") root.archiveDoneTask(String(m.id || ""))
-      else if (op === "moveTask") root.moveTask(String(m.id || ""), String(m.column || "todo"))
-      else if (op === "moveUp") root.moveTaskUp(String(m.id || ""))
-      else if (op === "moveDown") root.moveTaskDown(String(m.id || ""))
-      else if (op === "setProfile") root.setActiveProfile(String(m.id || ""))
-      else if (op === "createProfile") root.createProfile(String(m.name || ""))
-      else if (op === "renameProfile") root.renameProfile(String(m.id || ""), String(m.name || ""))
-      else if (op === "deleteProfile") root.deleteProfile(String(m.id || ""))
-      else if (op === "cycleProfile") root.cycleProfile(Number(m.dir) >= 0 ? 1 : -1)
-      else if (op === "pushTask") root.pushTaskToObsidian(String(m.id || ""))
-      else if (op === "undoPush") root.undoPushToObsidian(String(m.id || ""))
-      else if (op === "pushAll") root.pushAllDoneToObsidian()
-      else if (op === "set") { if (!root.applySetting(String(m.key || ""), m.value)) return false }
-      else return false
-      return true
-    }
+    function phaseDone(json: string) { return root.handlePhaseDonePayload(json) }
   }
 
-  // Whitelisted absolute setting write with shell.json-style coercion.
-  // Returns false for unknown keys so callers can report misuse.
-  function applySetting(key, value) {
-    if (!root.loaded) return false
-    var s = root.state.settings
-    var ints = ["workSec", "shortBreakSec", "longBreakSec", "longBreakInterval"]
-    var reals = ["tickVolume", "alarmVolume"]
-    var bools = ["tickEnabled", "alarmEnabled", "soundMuted", "kanbanMode", "todoEnabled", "kanbanEnabled", "showPomodoros",
-                 "autoStartBreaks", "autoStartWork", "notificationsEnabled", "obsidianEnabled"]
-    if (ints.indexOf(key) !== -1) {
-      var n = Math.floor(Number(value))
-      if (!isFinite(n)) return false
-      s[key] = n
-      if (root.isStopped) {
-        if ((key === "workSec" && root.phase === Model.PHASE_WORK)
-          || (key === "shortBreakSec" && root.phase === Model.PHASE_SHORT_BREAK)
-          || (key === "longBreakSec" && root.phase === Model.PHASE_LONG_BREAK)) {
-          root.state.timer.remainingSec = n
-          root.state.timer.phaseDurationSec = n
-        }
-      }
-    } else if (reals.indexOf(key) !== -1) {
-      var r = Number(value)
-      if (!isFinite(r)) return false
-      s[key] = Math.max(0, Math.min(1, r))
-    } else if (bools.indexOf(key) !== -1) {
-      s[key] = (value === true || value === "true" || value === 1 || value === "1")
-    } else if (key === "obsidianVaultPath") {
-      s[key] = String(value || "").slice(0, 500)
-    } else {
-      return false
-    }
-    root.saveState()
-    root.applyTickState()
-    return true
-  }
+  // ---- Bar Widget UI ----
+  readonly property bool showTimeReadout: !root.isStopped || root.cfg.showBarTimeWhenIdle === true
+  readonly property bool showHorizontalBar: !root.vertical && root.showTimeReadout
+  readonly property bool showVerticalBar: root.vertical && root.showTimeReadout
+  readonly property bool showRingOnBar: root.cfg.showBarRing !== false && !root.isStopped
+
+  readonly property real openPanelIndicatorWidth: root.showHorizontalBar ? barRow.implicitWidth : Style.bar.iconCanvas
+  readonly property real openPanelIndicatorHeight: Math.max(Style.space(10), Math.round(Style.bar.iconSlot * 0.55))
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   WidgetButton {
     id: button
@@ -572,142 +531,182 @@ BarWidget {
     text: ""
     labelVisible: false
     hasVisualContent: true
-    horizontalMargin: root.isStopped ? 8.75 : 4
+    horizontalMargin: root.showHorizontalBar ? Style.space(6) : 8.75
     verticalPadding: 8.75
-    fixedWidth: !root.vertical && !root.isStopped ? (runningContent.implicitWidth + 10) : -1
-    tooltipText: root.isStopped
-      ? "FocusFlow"
-      : Model.phaseLabel(root.phase) + (root.activeTask ? " - " + root.activeTask.text : "")
+    fixedWidth: root.showHorizontalBar ? (barRow.implicitWidth + Style.space(12)) : -1
+    fixedHeight: root.showVerticalBar ? (vertCol.implicitHeight + Style.space(8)) : -1
+    tooltipText: ""
 
-    onPressed: function(b) {
-      if (b === Qt.RightButton) root.toggleTimer()
-      else if (b === Qt.MiddleButton) root.resetTimer()
-      else root.toggleOverlay()
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) root.toggleTimer()
+      else if (mouseButton === Qt.MiddleButton) root.resetTimer()
+      else root.togglePanel()
     }
 
-    // Icon + progress ring, centered in the button slot (enlarged)
+    // Minimal medium-sized icon when idle (horizontal or vertical bar)
     Item {
       id: iconSlot
       anchors.centerIn: parent
-      width: Math.min(button.width, button.height) - 2
-      height: width
-      visible: root.vertical || root.isStopped
+      width: Style.bar.iconSlot
+      height: Style.bar.iconSlot
+      visible: !root.showTimeReadout
 
-      Canvas {
-        id: ring
-        anchors.fill: parent
-        property real progress: root.timerProgress
-        property color ringColor: root.phaseColor
-        property real ringWidth: Math.max(2, Style.space(2))
-        property bool showRing: root.isRunning || root.isPaused
-        onProgressChanged: requestPaint()
-        onRingColorChanged: requestPaint()
-        onRingWidthChanged: requestPaint()
-        onShowRingChanged: requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          var w = width, h = height
-          if (w <= 0 || h <= 0 || !showRing) return
-          var cx = w / 2, cy = h / 2
-          var r = Math.max(1, Math.min(cx, cy) - ringWidth / 2)
-          ctx.beginPath()
-          ctx.arc(cx, cy, r, 0, Math.PI * 2)
-          ctx.strokeStyle = Qt.rgba(ringColor.r, ringColor.g, ringColor.b, 0.15)
-          ctx.lineWidth = ringWidth
-          ctx.stroke()
-          if (progress > 0) {
-            var start = -Math.PI / 2
-            var end = start + Math.PI * 2 * Math.max(0, Math.min(1, progress))
-            ctx.beginPath()
-            ctx.arc(cx, cy, r, start, end)
-            ctx.strokeStyle = ringColor
-            ctx.lineWidth = ringWidth
-            ctx.lineCap = "round"
-            ctx.stroke()
-          }
-        }
-      }
-
-      Text {
-        id: icon
+      OpticalGlyph {
         anchors.centerIn: parent
-        text: "\uf254"
-        color: root.isRunning ? root.phaseColor : (root.bar ? root.bar.barForeground : Color.foreground)
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Math.min(parent.width * 0.62, Style.font.iconLarge)
-        font.bold: false
+        width: Style.bar.iconCanvas
+        height: Style.bar.iconCanvas
+        text: "\u{F051B}"
+        fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+        fontSize: Style.bar.iconFont
+        paintedSize: Style.bar.iconSize
+        color: button.foreground
       }
     }
 
-    // When running + horizontal bar: show ring + icon + countdown text
-    Item {
-      id: runningContent
+    // Horizontal bar readout (top / bottom bar)
+    Row {
+      id: barRow
       anchors.centerIn: parent
-      visible: !root.vertical && !root.isStopped
-      implicitWidth: ringH.width + countdownLabel.implicitWidth + Style.space(2)
-      implicitHeight: Math.max(ringH.height, countdownLabel.implicitHeight)
-      width: implicitWidth
-      height: implicitHeight
+      visible: root.showHorizontalBar
+      spacing: Style.space(5)
 
-      Canvas {
-        id: ringH
-        width: Style.bar.iconCanvas + Style.space(4)
-        height: width
+      Item {
+        width: Style.bar.iconCanvas
+        height: Style.bar.iconCanvas
         anchors.verticalCenter: parent.verticalCenter
-        anchors.left: parent.left
-        property real progress: root.timerProgress
-        property color ringColor: root.phaseColor
-        property real ringWidth: Math.max(2, Style.space(2))
-        onProgressChanged: requestPaint()
-        onRingColorChanged: requestPaint()
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        onPaint: {
-          var ctx = getContext("2d")
-          ctx.reset()
-          var w = width, h = height
-          if (w <= 0 || h <= 0) return
-          var cx = w / 2, cy = h / 2
-          var r = Math.max(1, Math.min(cx, cy) - ringWidth / 2)
-          ctx.beginPath()
-          ctx.arc(cx, cy, r, 0, Math.PI * 2)
-          ctx.strokeStyle = Qt.rgba(ringColor.r, ringColor.g, ringColor.b, 0.15)
-          ctx.lineWidth = ringWidth
-          ctx.stroke()
-          if (progress > 0) {
-            var start = -Math.PI / 2
-            var end = start + Math.PI * 2 * Math.max(0, Math.min(1, progress))
+
+        Canvas {
+          id: barRingH
+          anchors.fill: parent
+          visible: root.showRingOnBar
+          property real progress: root.timerProgress
+          property color ringColor: root.isPaused ? root.dimText : button.foreground
+          property real ringWidth: Math.max(1.5, Style.space(1.3))
+          onProgressChanged: requestPaint()
+          onRingColorChanged: requestPaint()
+          onVisibleChanged: if (visible) requestPaint()
+          onWidthChanged: if (visible) requestPaint()
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            var w = width, h = height
+            if (w <= 0 || h <= 0 || !visible) return
+            var cx = w / 2, cy = h / 2
+            var r = Math.max(1, Math.min(cx, cy) - ringWidth / 2)
             ctx.beginPath()
-            ctx.arc(cx, cy, r, start, end)
-            ctx.strokeStyle = ringColor
+            ctx.arc(cx, cy, r, 0, Math.PI * 2)
+            ctx.strokeStyle = Qt.rgba(ringColor.r, ringColor.g, ringColor.b, 0.22)
             ctx.lineWidth = ringWidth
-            ctx.lineCap = "round"
             ctx.stroke()
+            if (progress > 0) {
+              ctx.beginPath()
+              ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0, Math.min(1, progress)))
+              ctx.strokeStyle = ringColor
+              ctx.lineWidth = ringWidth
+              ctx.lineCap = "round"
+              ctx.stroke()
+            }
           }
         }
 
-        Text {
+        OpticalGlyph {
           anchors.centerIn: parent
-          text: "\uf254"
-          color: root.phaseColor
-          font.family: root.bar ? root.bar.fontFamily : Style.font.family
-          font.pixelSize: parent.width * 0.6
+          width: parent.width
+          height: parent.height
+          text: root.isPaused ? "\u{F03E4}" : "\u{F051B}"
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          fontSize: Style.bar.iconFont
+          paintedSize: root.showRingOnBar ? Math.round(Style.bar.iconSize * 0.72) : Style.bar.iconSize
+          color: root.isPaused ? root.dimText : button.foreground
         }
       }
 
       Text {
-        id: countdownLabel
         anchors.verticalCenter: parent.verticalCenter
-        anchors.left: ringH.right
-        anchors.leftMargin: Style.space(2)
-        visible: !root.vertical
+        textFormat: Text.PlainText
         text: root.displayText
-        color: root.phaseColor
+        color: root.isPaused ? root.dimText : button.foreground
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
+        font.bold: true
+      }
+    }
+
+    // Vertical bar readout (left / right bar): compact ring + stacked MM / SS
+    Column {
+      id: vertCol
+      anchors.centerIn: parent
+      visible: root.showVerticalBar
+      spacing: Style.space(2)
+
+      Item {
+        width: Style.bar.iconCanvas
+        height: Style.bar.iconCanvas
+        anchors.horizontalCenter: parent.horizontalCenter
+
+        Canvas {
+          id: barRingV
+          anchors.fill: parent
+          visible: root.showRingOnBar
+          property real progress: root.timerProgress
+          property color ringColor: root.isPaused ? root.dimText : button.foreground
+          property real ringWidth: Math.max(1.5, Style.space(1.3))
+          onProgressChanged: requestPaint()
+          onRingColorChanged: requestPaint()
+          onVisibleChanged: if (visible) requestPaint()
+          onWidthChanged: if (visible) requestPaint()
+          onPaint: {
+            var ctx = getContext("2d")
+            ctx.reset()
+            var w = width, h = height
+            if (w <= 0 || h <= 0 || !visible) return
+            var cx = w / 2, cy = h / 2
+            var r = Math.max(1, Math.min(cx, cy) - ringWidth / 2)
+            ctx.beginPath()
+            ctx.arc(cx, cy, r, 0, Math.PI * 2)
+            ctx.strokeStyle = Qt.rgba(ringColor.r, ringColor.g, ringColor.b, 0.22)
+            ctx.lineWidth = ringWidth
+            ctx.stroke()
+            if (progress > 0) {
+              ctx.beginPath()
+              ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0, Math.min(1, progress)))
+              ctx.strokeStyle = ringColor
+              ctx.lineWidth = ringWidth
+              ctx.lineCap = "round"
+              ctx.stroke()
+            }
+          }
+        }
+
+        OpticalGlyph {
+          anchors.centerIn: parent
+          width: parent.width
+          height: parent.height
+          text: root.isPaused ? "\u{F03E4}" : "\u{F051B}"
+          fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+          fontSize: Style.bar.iconFont
+          paintedSize: root.showRingOnBar ? Math.round(Style.bar.iconSize * 0.72) : Style.bar.iconSize
+          color: root.isPaused ? root.dimText : button.foreground
+        }
+      }
+
+      Text {
+        anchors.horizontalCenter: parent.horizontalCenter
+        textFormat: Text.PlainText
+        text: root.minutesText
+        color: root.isPaused ? root.dimText : button.foreground
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        font.bold: true
+      }
+
+      Text {
+        anchors.horizontalCenter: parent.horizontalCenter
+        textFormat: Text.PlainText
+        text: root.secondsText
+        color: root.isPaused ? root.dimText : Qt.rgba(button.foreground.r, button.foreground.g, button.foreground.b, 0.78)
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.caption
         font.bold: true
       }
     }

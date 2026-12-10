@@ -1,22 +1,19 @@
 {
   "schemaVersion": 1,
-  "id": "flowfocus",
-  "name": "FocusFlow",
-  "version": "1.5.0",
+  "id": "focusflow-v2",
+  "name": "FocusFlow v2",
+  "version": "2.0.0",
   "author": "kamal",
-  "description": "FocusFlow — Pomodoro timer with tick-tock sound and a to-do list with plain/kanban modes",
+  "description": "Focused Pomodoro timer with tick sound, chronograph ring, and customizable controls",
   "kinds": [
-    "bar-widget",
-    "overlay"
+    "bar-widget"
   ],
   "entryPoints": {
-    "barWidget": "BarWidget.qml",
-    "overlay": "Overlay.qml"
+    "barWidget": "BarWidget.qml"
   },
-  "keepLoaded": true,
   "barWidget": {
-    "displayName": "FocusFlow",
-    "description": "FocusFlow — Pomodoro timer with tick-tock sound and a to-do list with plain/kanban modes",
+    "displayName": "FocusFlow v2",
+    "description": "Focused Pomodoro timer with tick sound and minimalist controls",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -25,24 +22,26 @@
       "shortBreakSec": 300,
       "longBreakSec": 900,
       "longBreakInterval": 4,
-      "tickEnabled": false,
-      "tickVolume": 0.3,
+      "tickEnabled": true,
+      "tickVolume": 0.35,
       "alarmEnabled": true,
-      "alarmVolume": 0.5,
+      "alarmVolume": 0.6,
       "soundMuted": false,
-      "kanbanMode": false,
-      "showPomodoros": true,
       "autoStartBreaks": false,
       "autoStartWork": false,
+      "continueOnPhaseSwitch": true,
       "notificationsEnabled": true,
-      "obsidianEnabled": false,
-      "obsidianVaultPath": ""
+      "showBarRing": true,
+      "showBarTimeWhenIdle": false,
+      "showPresets": true,
+      "showDialDetails": true,
+      "showSessionStats": true
     },
     "schema": [
       {
         "key": "workSec",
         "type": "int",
-        "label": "Work duration (seconds)"
+        "label": "Focus duration (seconds)"
       },
       {
         "key": "shortBreakSec",
@@ -82,27 +81,7 @@
       {
         "key": "soundMuted",
         "type": "bool",
-        "label": "Mute all sounds (bell / M key)"
-      },
-      {
-        "key": "kanbanMode",
-        "type": "bool",
-        "label": "Use kanban board instead of plain list"
-      },
-      {
-        "key": "todoEnabled",
-        "type": "bool",
-        "label": "Enable To-Do view"
-      },
-      {
-        "key": "kanbanEnabled",
-        "type": "bool",
-        "label": "Enable Kanban view"
-      },
-      {
-        "key": "showPomodoros",
-        "type": "bool",
-        "label": "Show pomodoro counter on kanban cards"
+        "label": "Mute all sounds (M key)"
       },
       {
         "key": "autoStartBreaks",
@@ -112,7 +91,12 @@
       {
         "key": "autoStartWork",
         "type": "bool",
-        "label": "Auto-start next work session"
+        "label": "Auto-start focus after break"
+      },
+      {
+        "key": "continueOnPhaseSwitch",
+        "type": "bool",
+        "label": "Keep running when switching phase"
       },
       {
         "key": "notificationsEnabled",
@@ -120,14 +104,29 @@
         "label": "Desktop notifications on phase end"
       },
       {
-        "key": "obsidianEnabled",
+        "key": "showBarRing",
         "type": "bool",
-        "label": "Push tasks to notes app (manual approve)"
+        "label": "Show progress ring in bar"
       },
       {
-        "key": "obsidianVaultPath",
-        "type": "string",
-        "label": "Notes folder path (Obsidian, Logseq, or any markdown app)"
+        "key": "showBarTimeWhenIdle",
+        "type": "bool",
+        "label": "Show duration in bar when idle"
+      },
+      {
+        "key": "showPresets",
+        "type": "bool",
+        "label": "Show quick duration presets"
+      },
+      {
+        "key": "showDialDetails",
+        "type": "bool",
+        "label": "Show dial tick marks and end time"
+      },
+      {
+        "key": "showSessionStats",
+        "type": "bool",
+        "label": "Show today's focus stats"
       }
     ]
   }
