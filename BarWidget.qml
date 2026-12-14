@@ -35,10 +35,12 @@ BarWidget {
   property int todayFocusSec: 0
   property var cfg: Model.defaultSettings()
 
-  readonly property bool isContinuous: cfg.continuousMode === true
+  readonly property bool isContinuous: phase === Model.PHASE_FLOW
   readonly property bool isRunning: timerStatus === Model.STATUS_RUNNING
   readonly property bool isPaused: timerStatus === Model.STATUS_PAUSED
   readonly property bool isStopped: timerStatus === Model.STATUS_STOPPED
+  property bool pomodoroJustEnded: false
+  readonly property bool isPomodoroAlert: pomodoroJustEnded || (phase === Model.PHASE_WORK && !isStopped && remainingSec <= 10)
   readonly property int activeSec: isContinuous ? elapsedSec : remainingSec
   readonly property real timerProgress: isContinuous
     ? ((elapsedSec % 60) / 60)
@@ -55,9 +57,13 @@ BarWidget {
   }
   readonly property string phaseTitle: Model.phaseLabel(phase)
   readonly property color dimText: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.62)
-  readonly property color phaseColor: phase === Model.PHASE_WORK
-    ? Commons.Color.accent
-    : (phase === Model.PHASE_LONG_BREAK ? Commons.Color.urgent : Commons.Color.foreground)
+  readonly property color breakColor: Qt.tint(Commons.Color.foreground, Qt.rgba(0.25, 0.78, 0.72, 0.55))
+  readonly property color phaseColor: isPomodoroAlert
+    ? Commons.Color.urgent
+    : (phase === Model.PHASE_BREAK ? breakColor : Commons.Color.accent)
+  readonly property color barTintColor: isPaused
+    ? dimText
+    : (isPomodoroAlert ? Commons.Color.urgent : (phase === Model.PHASE_BREAK ? breakColor : button.foreground))
 
   function syncPropertiesFromModel() {
     var s = root.modelState
@@ -123,10 +129,10 @@ BarWidget {
   function syncSettingsFromShellJson(commitAfter) {
     var s = root.modelState.settings
     var allKeys = [
-      "workSec", "shortBreakSec", "longBreakSec", "longBreakInterval",
+      "workSec", "breakSec",
       "tickVolume", "alarmVolume",
       "tickEnabled", "alarmEnabled", "soundMuted",
-      "autoStartBreaks", "autoStartWork", "continueOnPhaseSwitch", "continuousMode", "notificationsEnabled",
+      "autoStartBreaks", "autoStartWork", "continueOnPhaseSwitch", "notificationsEnabled",
       "showBarRing", "showBarTimeWhenIdle", "showPresets", "showDialDetails", "showSessionStats"
     ]
     var changed = false
@@ -324,6 +330,7 @@ BarWidget {
       var finishedLabel = Model.phaseLabel(res.finishedPhase)
       var nextLabel = Model.phaseLabel(root.modelState.timer.phase)
       var autoStarted = Model.shouldAutoStart(root.modelState)
+      root.pomodoroJustEnded = (res.finishedPhase === Model.PHASE_WORK && !autoStarted)
       if (autoStarted) {
         Model.startTimer(root.modelState)
       }
@@ -384,6 +391,7 @@ BarWidget {
 
   // ---- Controls ----
   function startTimer() {
+    root.pomodoroJustEnded = false
     alarmMuteTimer.stop()
     Model.startTimer(root.modelState)
     root.commitMutation()
@@ -395,6 +403,7 @@ BarWidget {
   }
 
   function resumeTimer() {
+    root.pomodoroJustEnded = false
     alarmMuteTimer.stop()
     Model.resumeTimer(root.modelState)
     root.commitMutation()
@@ -407,18 +416,21 @@ BarWidget {
   }
 
   function resetTimer() {
+    root.pomodoroJustEnded = false
     alarmMuteTimer.stop()
     Model.resetTimer(root.modelState)
     root.commitMutation()
   }
 
   function skipPhase() {
+    root.pomodoroJustEnded = false
     alarmMuteTimer.stop()
     Model.skipPhase(root.modelState)
     root.commitMutation()
   }
 
   function setPhase(newPhase) {
+    root.pomodoroJustEnded = false
     alarmMuteTimer.stop()
     Model.setPhase(root.modelState, newPhase)
     root.commitMutation()
@@ -427,10 +439,10 @@ BarWidget {
   function adjustMinutes(deltaMin) {
     var t = root.modelState.timer
     var deltaSec = Math.floor(Number(deltaMin) || 0) * 60
-    if (deltaSec === 0) return
+    if (deltaSec === 0 || t.phase === Model.PHASE_FLOW) return
     if (t.status === Model.STATUS_STOPPED) {
-      var key = t.phase === Model.PHASE_WORK ? "workSec" : (t.phase === Model.PHASE_SHORT_BREAK ? "shortBreakSec" : "longBreakSec")
-      var maxSec = t.phase === Model.PHASE_SHORT_BREAK ? 1800 : (t.phase === Model.PHASE_LONG_BREAK ? 3600 : 7200)
+      var key = t.phase === Model.PHASE_WORK ? "workSec" : "breakSec"
+      var maxSec = t.phase === Model.PHASE_BREAK ? 3600 : 7200
       var nextVal = Math.max(60, Math.min(maxSec, root.modelState.settings[key] + deltaSec))
       root.applySetting(key, nextVal)
     } else if (t.status === Model.STATUS_RUNNING) {
@@ -471,20 +483,9 @@ BarWidget {
     var clean = Model.sanitizeSettings(candidate)
     root.modelState.settings = clean
 
-    if (key === "continuousMode" && root.modelState.timer.status === Model.STATUS_RUNNING) {
-      if (clean.continuousMode) {
-        root.modelState.timer.startMs = Date.now() - (root.modelState.timer.elapsedSec || 0) * 1000
-      } else {
-        var dSec = Model.phaseDurationSec(root.modelState.timer.phase, clean)
-        root.modelState.timer.phaseDurationSec = dSec
-        root.modelState.timer.remainingSec = dSec
-        root.modelState.timer.deadlineMs = Date.now() + dSec * 1000
-      }
-    }
     if (root.modelState.timer.status === Model.STATUS_STOPPED) {
       if ((key === "workSec" && root.modelState.timer.phase === Model.PHASE_WORK)
-        || (key === "shortBreakSec" && root.modelState.timer.phase === Model.PHASE_SHORT_BREAK)
-        || (key === "longBreakSec" && root.modelState.timer.phase === Model.PHASE_LONG_BREAK)) {
+        || (key === "breakSec" && root.modelState.timer.phase === Model.PHASE_BREAK)) {
         var dur = Model.phaseDurationSec(root.modelState.timer.phase, clean)
         root.modelState.timer.remainingSec = dur
         root.modelState.timer.phaseDurationSec = dur
@@ -640,7 +641,7 @@ BarWidget {
           anchors.fill: parent
           visible: root.showRingOnBar
           property real progress: root.timerProgress
-          property color ringColor: root.isPaused ? root.dimText : button.foreground
+          property color ringColor: root.barTintColor
           property real ringWidth: Math.max(1.5, Style.space(1.3))
           onProgressChanged: requestPaint()
           onRingColorChanged: requestPaint()
@@ -677,7 +678,7 @@ BarWidget {
           fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
           fontSize: Style.bar.iconFont
           paintedSize: root.showRingOnBar ? Math.round(Style.bar.iconSize * 0.72) : Style.bar.iconSize
-          color: root.isPaused ? root.dimText : button.foreground
+          color: root.barTintColor
         }
       }
 
@@ -685,7 +686,7 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: root.displayText
-        color: root.isPaused ? root.dimText : button.foreground
+        color: root.barTintColor
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         font.bold: true
@@ -709,7 +710,7 @@ BarWidget {
           anchors.fill: parent
           visible: root.showRingOnBar
           property real progress: root.timerProgress
-          property color ringColor: root.isPaused ? root.dimText : button.foreground
+          property color ringColor: root.barTintColor
           property real ringWidth: Math.max(1.5, Style.space(1.3))
           onProgressChanged: requestPaint()
           onRingColorChanged: requestPaint()
@@ -746,7 +747,7 @@ BarWidget {
           fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
           fontSize: Style.bar.iconFont
           paintedSize: root.showRingOnBar ? Math.round(Style.bar.iconSize * 0.72) : Style.bar.iconSize
-          color: root.isPaused ? root.dimText : button.foreground
+          color: root.barTintColor
         }
       }
 
@@ -754,7 +755,7 @@ BarWidget {
         anchors.horizontalCenter: parent.horizontalCenter
         textFormat: Text.PlainText
         text: root.minutesText
-        color: root.isPaused ? root.dimText : button.foreground
+        color: root.barTintColor
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.bodySmall
         font.bold: true
@@ -764,7 +765,7 @@ BarWidget {
         anchors.horizontalCenter: parent.horizontalCenter
         textFormat: Text.PlainText
         text: root.secondsText
-        color: root.isPaused ? root.dimText : Qt.rgba(button.foreground.r, button.foreground.g, button.foreground.b, 0.78)
+        color: root.isPaused ? root.dimText : Qt.rgba(root.barTintColor.r, root.barTintColor.g, root.barTintColor.b, 0.82)
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.caption
         font.bold: true

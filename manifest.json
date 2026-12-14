@@ -19,9 +19,7 @@
     "defaultSection": "right",
     "defaults": {
       "workSec": 1500,
-      "shortBreakSec": 300,
-      "longBreakSec": 900,
-      "longBreakInterval": 4,
+      "breakSec": 300,
       "tickEnabled": true,
       "tickVolume": 0.35,
       "alarmEnabled": true,
@@ -30,7 +28,6 @@
       "autoStartBreaks": false,
       "autoStartWork": false,
       "continueOnPhaseSwitch": true,
-      "continuousMode": false,
       "notificationsEnabled": true,
       "showBarRing": true,
       "showBarTimeWhenIdle": false,
@@ -42,22 +39,12 @@
       {
         "key": "workSec",
         "type": "int",
-        "label": "Focus duration (seconds)"
+        "label": "Pomodoro duration (seconds)"
       },
       {
-        "key": "shortBreakSec",
+        "key": "breakSec",
         "type": "int",
-        "label": "Short break (seconds)"
-      },
-      {
-        "key": "longBreakSec",
-        "type": "int",
-        "label": "Long break (seconds)"
-      },
-      {
-        "key": "longBreakInterval",
-        "type": "int",
-        "label": "Cycles before long break"
+        "label": "Default break duration (seconds)"
       },
       {
         "key": "tickEnabled",
@@ -92,17 +79,12 @@
       {
         "key": "autoStartWork",
         "type": "bool",
-        "label": "Auto-start focus after break"
+        "label": "Auto-start Pomodoro after break"
       },
       {
         "key": "continueOnPhaseSwitch",
         "type": "bool",
-        "label": "Keep running when switching phase"
-      },
-      {
-        "key": "continuousMode",
-        "type": "bool",
-        "label": "Continuous mode (stopwatch)"
+        "label": "Keep running when switching mode"
       },
       {
         "key": "notificationsEnabled",

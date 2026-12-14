@@ -36,9 +36,7 @@ Panel {
   readonly property color dimText: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.56)
   readonly property color surfaceTint: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
   readonly property color subtleBorder: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.14)
-  readonly property color phaseColor: phase === Model.PHASE_WORK
-    ? Commons.Color.accent
-    : (phase === Model.PHASE_LONG_BREAK ? Commons.Color.urgent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.88))
+  readonly property color phaseColor: ff ? ff.phaseColor : Commons.Color.accent
 
   property string view: "timer" // "timer" | "settings"
   readonly property int panelWidth: Style.space(424)
@@ -49,27 +47,19 @@ Panel {
 
   function stepDuration(key, deltaMin, minMin, maxMin) {
     if (!root.ff) return
-    if (key === "longBreakInterval") {
-      var curInt = Number(root.cfg.longBreakInterval || 4)
-      root.ff.applySetting(key, Math.max(minMin, Math.min(maxMin, curInt + deltaMin)))
-      return
-    }
     var curMin = Math.round((root.cfg[key] || 1500) / 60)
     var nextMin = Math.max(minMin, Math.min(maxMin, curMin + deltaMin))
     root.ff.applySetting(key, nextMin * 60)
   }
 
   function presetsForPhase() {
-    if (root.phase === Model.PHASE_SHORT_BREAK) return [3, 5, 10, 15]
-    if (root.phase === Model.PHASE_LONG_BREAK) return [10, 15, 20, 30]
+    if (root.phase === Model.PHASE_BREAK) return [5, 10, 15, 20]
     return [15, 25, 45, 60]
   }
 
   function applyPresetMinutes(mins) {
-    if (!root.ff) return
-    var key = root.phase === Model.PHASE_WORK
-      ? "workSec"
-      : (root.phase === Model.PHASE_SHORT_BREAK ? "shortBreakSec" : "longBreakSec")
+    if (!root.ff || root.isContinuous) return
+    var key = root.phase === Model.PHASE_WORK ? "workSec" : "breakSec"
     root.ff.applySetting(key, mins * 60)
     if (!root.isStopped) root.ff.resetTimer()
   }
@@ -77,9 +67,8 @@ Panel {
   function phaseShortTag() {
     if (root.isPaused) return "PAUSED"
     if (root.isContinuous) return "FLOW"
-    if (root.phase === Model.PHASE_WORK) return "FOCUS"
-    if (root.phase === Model.PHASE_SHORT_BREAK) return "SHORT"
-    return "LONG"
+    if (root.phase === Model.PHASE_BREAK) return "BREAK"
+    return "POMODORO"
   }
 
   // ---- Local helper components ----
@@ -209,8 +198,8 @@ Panel {
         else if (k === "s") root.toggleSettings()
         else if (k === "n") root.ff.skipPhase()
         else if (k === "1") root.ff.setPhase(Model.PHASE_WORK)
-        else if (k === "2") root.ff.setPhase(Model.PHASE_SHORT_BREAK)
-        else if (k === "3") root.ff.setPhase(Model.PHASE_LONG_BREAK)
+        else if (k === "2") root.ff.setPhase(Model.PHASE_FLOW)
+        else if (k === "3") root.ff.setPhase(Model.PHASE_BREAK)
       }
     }
 
@@ -472,9 +461,9 @@ Panel {
               spacing: 0
               Repeater {
                 model: [
-                  { id: Model.PHASE_WORK, label: "Focus" },
-                  { id: Model.PHASE_SHORT_BREAK, label: "Short" },
-                  { id: Model.PHASE_LONG_BREAK, label: "Long" }
+                  { id: Model.PHASE_WORK, label: "Pomodoro" },
+                  { id: Model.PHASE_FLOW, label: "Flow" },
+                  { id: Model.PHASE_BREAK, label: "Break" }
                 ]
                 delegate: Button {
                   required property var modelData
@@ -664,31 +653,17 @@ Panel {
 
             CompactStepper {
               width: (parent.width - parent.columnSpacing) / 2
-              label: "Focus"
+              label: "Pomodoro"
               value: Math.round((root.cfg.workSec || 1500) / 60) + "m"
               onDecrease: root.stepDuration("workSec", -1, 1, 120)
               onIncrease: root.stepDuration("workSec", 1, 1, 120)
             }
             CompactStepper {
               width: (parent.width - parent.columnSpacing) / 2
-              label: "Short break"
-              value: Math.round((root.cfg.shortBreakSec || 300) / 60) + "m"
-              onDecrease: root.stepDuration("shortBreakSec", -1, 1, 30)
-              onIncrease: root.stepDuration("shortBreakSec", 1, 1, 30)
-            }
-            CompactStepper {
-              width: (parent.width - parent.columnSpacing) / 2
-              label: "Long break"
-              value: Math.round((root.cfg.longBreakSec || 900) / 60) + "m"
-              onDecrease: root.stepDuration("longBreakSec", -1, 1, 60)
-              onIncrease: root.stepDuration("longBreakSec", 1, 1, 60)
-            }
-            CompactStepper {
-              width: (parent.width - parent.columnSpacing) / 2
-              label: "Long every"
-              value: (root.cfg.longBreakInterval || 4) + "x"
-              onDecrease: root.stepDuration("longBreakInterval", -1, 1, 12)
-              onIncrease: root.stepDuration("longBreakInterval", 1, 1, 12)
+              label: "Default break"
+              value: Math.round((root.cfg.breakSec || 300) / 60) + "m"
+              onDecrease: root.stepDuration("breakSec", -1, 1, 60)
+              onIncrease: root.stepDuration("breakSec", 1, 1, 60)
             }
           }
 
@@ -849,16 +824,9 @@ Panel {
             CompactToggle {
               width: (parent.width - parent.columnSpacing) / 2
               label: "Keep running on switch"
-              description: "Focus ↔ Break stays live"
+              description: "Pomodoro ↔ Flow ↔ Break"
               checked: root.cfg.continueOnPhaseSwitch !== false
               onClicked: if (root.ff) root.ff.applySetting("continueOnPhaseSwitch", !(root.cfg.continueOnPhaseSwitch !== false))
-            }
-            CompactToggle {
-              width: (parent.width - parent.columnSpacing) / 2
-              label: "Continuous mode"
-              description: "Stopwatch count-up, no reset"
-              checked: root.cfg.continuousMode === true
-              onClicked: if (root.ff) root.ff.applySetting("continuousMode", !(root.cfg.continuousMode === true))
             }
             CompactToggle {
               width: (parent.width - parent.columnSpacing) / 2

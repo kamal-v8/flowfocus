@@ -1,8 +1,8 @@
 // FocusFlow v2 TimerModel — pure Pomodoro state machine, deadline math, and settings sanitization.
 
 var PHASE_WORK = "work"
-var PHASE_SHORT_BREAK = "short-break"
-var PHASE_LONG_BREAK = "long-break"
+var PHASE_FLOW = "flow"
+var PHASE_BREAK = "break"
 
 var STATUS_STOPPED = "stopped"
 var STATUS_RUNNING = "running"
@@ -19,9 +19,7 @@ function localDateKey(nowMsVal) {
 function defaultSettings() {
   return {
     workSec: 1500,
-    shortBreakSec: 300,
-    longBreakSec: 900,
-    longBreakInterval: 4,
+    breakSec: 300,
     tickEnabled: true,
     tickVolume: 0.35,
     alarmEnabled: true,
@@ -30,7 +28,6 @@ function defaultSettings() {
     autoStartBreaks: false,
     autoStartWork: false,
     continueOnPhaseSwitch: true,
-    continuousMode: false,
     notificationsEnabled: true,
     showBarRing: true,
     showBarTimeWhenIdle: false,
@@ -87,9 +84,7 @@ function sanitizeSettings(raw) {
   var src = (raw && typeof raw === "object") ? raw : {}
   return {
     workSec: clampInt(src.workSec, 60, 7200, def.workSec),
-    shortBreakSec: clampInt(src.shortBreakSec, 30, 1800, def.shortBreakSec),
-    longBreakSec: clampInt(src.longBreakSec, 60, 3600, def.longBreakSec),
-    longBreakInterval: clampInt(src.longBreakInterval, 1, 12, def.longBreakInterval),
+    breakSec: clampInt(src.breakSec !== undefined ? src.breakSec : src.shortBreakSec, 60, 3600, def.breakSec),
     tickEnabled: coerceBool(src.tickEnabled, def.tickEnabled),
     tickVolume: clampReal(src.tickVolume, 0, 1, def.tickVolume),
     alarmEnabled: coerceBool(src.alarmEnabled, def.alarmEnabled),
@@ -98,7 +93,6 @@ function sanitizeSettings(raw) {
     autoStartBreaks: coerceBool(src.autoStartBreaks, def.autoStartBreaks),
     autoStartWork: coerceBool(src.autoStartWork, def.autoStartWork),
     continueOnPhaseSwitch: coerceBool(src.continueOnPhaseSwitch, def.continueOnPhaseSwitch),
-    continuousMode: coerceBool(src.continuousMode, def.continuousMode),
     notificationsEnabled: coerceBool(src.notificationsEnabled, def.notificationsEnabled),
     showBarRing: coerceBool(src.showBarRing, def.showBarRing),
     showBarTimeWhenIdle: coerceBool(src.showBarTimeWhenIdle, def.showBarTimeWhenIdle),
@@ -129,8 +123,10 @@ function parse(raw) {
     if (!parsed || typeof parsed !== "object") return fallback
     var s = sanitizeSettings(parsed.settings)
     var tmSrc = (parsed.timer && typeof parsed.timer === "object") ? parsed.timer : {}
-    var phase = [PHASE_WORK, PHASE_SHORT_BREAK, PHASE_LONG_BREAK].indexOf(tmSrc.phase) !== -1
-      ? tmSrc.phase : PHASE_WORK
+    var rawPhase = tmSrc.phase
+    if (rawPhase === "short-break" || rawPhase === "long-break") rawPhase = PHASE_BREAK
+    var phase = [PHASE_WORK, PHASE_FLOW, PHASE_BREAK].indexOf(rawPhase) !== -1
+      ? rawPhase : PHASE_WORK
     var status = [STATUS_STOPPED, STATUS_RUNNING, STATUS_PAUSED].indexOf(tmSrc.status) !== -1
       ? tmSrc.status : STATUS_STOPPED
     var phaseDur = clampInt(tmSrc.phaseDurationSec, 1, 7200, phaseDurationSec(phase, s))
@@ -167,23 +163,15 @@ function serialize(state) {
 
 function phaseDurationSec(phase, settings) {
   if (phase === PHASE_WORK) return settings.workSec
-  if (phase === PHASE_SHORT_BREAK) return settings.shortBreakSec
-  if (phase === PHASE_LONG_BREAK) return settings.longBreakSec
+  if (phase === PHASE_BREAK) return settings.breakSec
   return settings.workSec
 }
 
 function phaseLabel(phase) {
-  if (phase === PHASE_WORK) return "Focus"
-  if (phase === PHASE_SHORT_BREAK) return "Short Break"
-  if (phase === PHASE_LONG_BREAK) return "Long Break"
-  return "Focus"
-}
-
-function nextBreakPhase(completedWorkPhases, settings) {
-  if (completedWorkPhases > 0 && completedWorkPhases % settings.longBreakInterval === 0) {
-    return PHASE_LONG_BREAK
-  }
-  return PHASE_SHORT_BREAK
+  if (phase === PHASE_WORK) return "Pomodoro"
+  if (phase === PHASE_FLOW) return "Flow"
+  if (phase === PHASE_BREAK) return "Break"
+  return "Pomodoro"
 }
 
 function formatTime(totalSec) {
@@ -232,7 +220,7 @@ function settleLoadedState(state, nowMsVal) {
   var t = state.timer
   state.stats = ensureTodayStats(state.stats, now)
   if (t.status === STATUS_RUNNING) {
-    if (state.settings.continuousMode === true) {
+    if (t.phase === PHASE_FLOW) {
       if (t.startMs > 0 && t.startMs <= now) {
         t.elapsedSec = elapsedFromStart(t.startMs, now)
       } else {
@@ -257,7 +245,7 @@ function settleLoadedState(state, nowMsVal) {
 function startTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
-  if (state.settings.continuousMode === true) {
+  if (t.phase === PHASE_FLOW) {
     t.elapsedSec = 0
     t.startMs = now
     t.deadlineMs = 0
@@ -276,7 +264,7 @@ function pauseTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
   if (t.status !== STATUS_RUNNING) return state
-  if (state.settings.continuousMode === true) {
+  if (t.phase === PHASE_FLOW) {
     t.elapsedSec = elapsedFromStart(t.startMs, now)
     t.startMs = 0
     t.status = STATUS_PAUSED
@@ -292,7 +280,7 @@ function resumeTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
   if (t.status !== STATUS_PAUSED) return state
-  if (state.settings.continuousMode === true) {
+  if (t.phase === PHASE_FLOW) {
     t.startMs = now - (t.elapsedSec || 0) * 1000
     t.status = STATUS_RUNNING
     return state
@@ -316,12 +304,8 @@ function resetTimer(state) {
 }
 
 function setPhase(state, newPhase, nowMsVal) {
-  if ([PHASE_WORK, PHASE_SHORT_BREAK, PHASE_LONG_BREAK].indexOf(newPhase) === -1) return state
+  if ([PHASE_WORK, PHASE_FLOW, PHASE_BREAK].indexOf(newPhase) === -1) return state
   if (state.timer.phase === newPhase) return state
-  if (state.settings.continuousMode === true) {
-    state.timer.phase = newPhase
-    return state
-  }
   var wasRunning = state.timer.status === STATUS_RUNNING
   state.timer.phase = newPhase
   if (wasRunning && state.settings.continueOnPhaseSwitch !== false) {
@@ -334,7 +318,7 @@ function skipPhase(state) {
   var t = state.timer
   if (t.phase === PHASE_WORK) {
     t.completedWorkPhases++
-    t.phase = nextBreakPhase(t.completedWorkPhases, state.settings)
+    t.phase = PHASE_BREAK
   } else {
     t.phase = PHASE_WORK
   }
@@ -350,7 +334,7 @@ function completePhase(state, nowMsVal) {
     t.completedWorkPhases++
     state.stats.completedSessions++
     state.stats.focusSec += Math.max(0, Math.floor(t.phaseDurationSec || state.settings.workSec))
-    t.phase = nextBreakPhase(t.completedWorkPhases, state.settings)
+    t.phase = PHASE_BREAK
   } else {
     t.phase = PHASE_WORK
   }
@@ -374,8 +358,8 @@ function cycleIndex(completedWorkPhases, longBreakInterval) {
 if (typeof module !== "undefined") {
   module.exports = {
     PHASE_WORK: PHASE_WORK,
-    PHASE_SHORT_BREAK: PHASE_SHORT_BREAK,
-    PHASE_LONG_BREAK: PHASE_LONG_BREAK,
+    PHASE_FLOW: PHASE_FLOW,
+    PHASE_BREAK: PHASE_BREAK,
     STATUS_STOPPED: STATUS_STOPPED,
     STATUS_RUNNING: STATUS_RUNNING,
     STATUS_PAUSED: STATUS_PAUSED,
@@ -388,7 +372,6 @@ if (typeof module !== "undefined") {
     serialize: serialize,
     phaseDurationSec: phaseDurationSec,
     phaseLabel: phaseLabel,
-    nextBreakPhase: nextBreakPhase,
     formatTime: formatTime,
     formatClockTime: formatClockTime,
     remainingFromDeadline: remainingFromDeadline,
