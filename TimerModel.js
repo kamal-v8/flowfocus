@@ -30,6 +30,7 @@ function defaultSettings() {
     autoStartBreaks: false,
     autoStartWork: false,
     continueOnPhaseSwitch: true,
+    continuousMode: false,
     notificationsEnabled: true,
     showBarRing: true,
     showBarTimeWhenIdle: false,
@@ -48,6 +49,8 @@ function defaultState() {
       phaseDurationSec: 1500,
       remainingSec: 1500,
       deadlineMs: 0,
+      elapsedSec: 0,
+      startMs: 0,
       completedWorkPhases: 0
     },
     stats: {
@@ -95,6 +98,7 @@ function sanitizeSettings(raw) {
     autoStartBreaks: coerceBool(src.autoStartBreaks, def.autoStartBreaks),
     autoStartWork: coerceBool(src.autoStartWork, def.autoStartWork),
     continueOnPhaseSwitch: coerceBool(src.continueOnPhaseSwitch, def.continueOnPhaseSwitch),
+    continuousMode: coerceBool(src.continuousMode, def.continuousMode),
     notificationsEnabled: coerceBool(src.notificationsEnabled, def.notificationsEnabled),
     showBarRing: coerceBool(src.showBarRing, def.showBarRing),
     showBarTimeWhenIdle: coerceBool(src.showBarTimeWhenIdle, def.showBarTimeWhenIdle),
@@ -133,6 +137,9 @@ function parse(raw) {
     var rem = clampInt(tmSrc.remainingSec, 0, 7200, phaseDur)
     var deadlineMs = (typeof tmSrc.deadlineMs === "number" && isFinite(tmSrc.deadlineMs) && tmSrc.deadlineMs > 0)
       ? tmSrc.deadlineMs : 0
+    var elapsedSec = clampInt(tmSrc.elapsedSec, 0, 864000, 0)
+    var startMs = (typeof tmSrc.startMs === "number" && isFinite(tmSrc.startMs) && tmSrc.startMs > 0)
+      ? tmSrc.startMs : 0
     var completed = Math.max(0, Math.floor(Number(tmSrc.completedWorkPhases) || 0))
     return {
       version: 2,
@@ -142,6 +149,8 @@ function parse(raw) {
         phaseDurationSec: phaseDur,
         remainingSec: rem,
         deadlineMs: deadlineMs,
+        elapsedSec: elapsedSec,
+        startMs: startMs,
         completedWorkPhases: completed
       },
       stats: ensureTodayStats(parsed.stats),
@@ -202,6 +211,12 @@ function remainingFromDeadline(deadlineMs, nowMsVal) {
   return Math.max(0, Math.ceil((deadlineMs - now) / 1000))
 }
 
+function elapsedFromStart(startMs, nowMsVal) {
+  if (!startMs) return 0
+  var now = nowMsVal !== undefined ? nowMsVal : Date.now()
+  return Math.max(0, Math.floor((now - startMs) / 1000))
+}
+
 function progress(phaseDurationSecVal, remainingSecVal) {
   var dur = Number(phaseDurationSecVal) || 0
   if (dur <= 0) return 0
@@ -217,6 +232,15 @@ function settleLoadedState(state, nowMsVal) {
   var t = state.timer
   state.stats = ensureTodayStats(state.stats, now)
   if (t.status === STATUS_RUNNING) {
+    if (state.settings.continuousMode === true) {
+      if (t.startMs > 0 && t.startMs <= now) {
+        t.elapsedSec = elapsedFromStart(t.startMs, now)
+      } else {
+        t.status = STATUS_PAUSED
+        t.startMs = 0
+      }
+      return state
+    }
     if (!t.deadlineMs || t.deadlineMs <= now) {
       t.status = STATUS_PAUSED
       t.deadlineMs = 0
@@ -233,6 +257,13 @@ function settleLoadedState(state, nowMsVal) {
 function startTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
+  if (state.settings.continuousMode === true) {
+    t.elapsedSec = 0
+    t.startMs = now
+    t.deadlineMs = 0
+    t.status = STATUS_RUNNING
+    return state
+  }
   var dur = phaseDurationSec(t.phase, state.settings)
   t.phaseDurationSec = dur
   t.remainingSec = dur
@@ -245,6 +276,12 @@ function pauseTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
   if (t.status !== STATUS_RUNNING) return state
+  if (state.settings.continuousMode === true) {
+    t.elapsedSec = elapsedFromStart(t.startMs, now)
+    t.startMs = 0
+    t.status = STATUS_PAUSED
+    return state
+  }
   t.remainingSec = remainingFromDeadline(t.deadlineMs, now)
   t.deadlineMs = 0
   t.status = STATUS_PAUSED
@@ -255,6 +292,11 @@ function resumeTimer(state, nowMsVal) {
   var now = nowMsVal !== undefined ? nowMsVal : Date.now()
   var t = state.timer
   if (t.status !== STATUS_PAUSED) return state
+  if (state.settings.continuousMode === true) {
+    t.startMs = now - (t.elapsedSec || 0) * 1000
+    t.status = STATUS_RUNNING
+    return state
+  }
   if (t.remainingSec <= 0) t.remainingSec = phaseDurationSec(t.phase, state.settings)
   t.deadlineMs = now + t.remainingSec * 1000
   t.status = STATUS_RUNNING
@@ -266,6 +308,8 @@ function resetTimer(state) {
   var dur = phaseDurationSec(t.phase, state.settings)
   t.status = STATUS_STOPPED
   t.deadlineMs = 0
+  t.startMs = 0
+  t.elapsedSec = 0
   t.phaseDurationSec = dur
   t.remainingSec = dur
   return state
@@ -274,6 +318,10 @@ function resetTimer(state) {
 function setPhase(state, newPhase, nowMsVal) {
   if ([PHASE_WORK, PHASE_SHORT_BREAK, PHASE_LONG_BREAK].indexOf(newPhase) === -1) return state
   if (state.timer.phase === newPhase) return state
+  if (state.settings.continuousMode === true) {
+    state.timer.phase = newPhase
+    return state
+  }
   var wasRunning = state.timer.status === STATUS_RUNNING
   state.timer.phase = newPhase
   if (wasRunning && state.settings.continueOnPhaseSwitch !== false) {
@@ -344,6 +392,7 @@ if (typeof module !== "undefined") {
     formatTime: formatTime,
     formatClockTime: formatClockTime,
     remainingFromDeadline: remainingFromDeadline,
+    elapsedFromStart: elapsedFromStart,
     progress: progress,
     settleLoadedState: settleLoadedState,
     startTimer: startTimer,

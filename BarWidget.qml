@@ -28,23 +28,29 @@ BarWidget {
   property int remainingSec: 1500
   property int phaseDurationSec: 1500
   property real deadlineMs: 0
+  property int elapsedSec: 0
+  property real startMs: 0
   property int completedWorkPhases: 0
   property int todaySessions: 0
   property int todayFocusSec: 0
   property var cfg: Model.defaultSettings()
 
+  readonly property bool isContinuous: cfg.continuousMode === true
   readonly property bool isRunning: timerStatus === Model.STATUS_RUNNING
   readonly property bool isPaused: timerStatus === Model.STATUS_PAUSED
   readonly property bool isStopped: timerStatus === Model.STATUS_STOPPED
-  readonly property real timerProgress: Model.progress(phaseDurationSec, remainingSec)
-  readonly property string displayText: Model.formatTime(remainingSec)
+  readonly property int activeSec: isContinuous ? elapsedSec : remainingSec
+  readonly property real timerProgress: isContinuous
+    ? ((elapsedSec % 60) / 60)
+    : Model.progress(phaseDurationSec, remainingSec)
+  readonly property string displayText: Model.formatTime(activeSec)
   readonly property string minutesText: {
-    var sec = Math.max(0, Math.floor(remainingSec))
+    var sec = Math.max(0, Math.floor(activeSec))
     var m = Math.floor(sec / 60)
     return (m < 10 ? "0" : "") + m
   }
   readonly property string secondsText: {
-    var s = Math.max(0, Math.floor(remainingSec)) % 60
+    var s = Math.max(0, Math.floor(activeSec)) % 60
     return (s < 10 ? "0" : "") + s
   }
   readonly property string phaseTitle: Model.phaseLabel(phase)
@@ -60,6 +66,8 @@ BarWidget {
     root.remainingSec = s.timer.remainingSec
     root.phaseDurationSec = s.timer.phaseDurationSec
     root.deadlineMs = s.timer.deadlineMs
+    root.elapsedSec = s.timer.elapsedSec || 0
+    root.startMs = s.timer.startMs || 0
     root.completedWorkPhases = s.timer.completedWorkPhases
     root.todaySessions = s.stats.completedSessions
     root.todayFocusSec = s.stats.focusSec
@@ -68,6 +76,10 @@ BarWidget {
 
   // ---- Persistence (writes ONLY on transitions & settings changes) ----
   property string _lastSerialized: ""
+
+  Component.onCompleted: {
+    Quickshell.execDetached(["/usr/bin/mkdir", "-p", root.stateHome + "/omarchy"])
+  }
 
   FileView {
     id: stateFile
@@ -114,7 +126,7 @@ BarWidget {
       "workSec", "shortBreakSec", "longBreakSec", "longBreakInterval",
       "tickVolume", "alarmVolume",
       "tickEnabled", "alarmEnabled", "soundMuted",
-      "autoStartBreaks", "autoStartWork", "continueOnPhaseSwitch", "notificationsEnabled",
+      "autoStartBreaks", "autoStartWork", "continueOnPhaseSwitch", "continuousMode", "notificationsEnabled",
       "showBarRing", "showBarTimeWhenIdle", "showPresets", "showDialDetails", "showSessionStats"
     ]
     var changed = false
@@ -133,7 +145,17 @@ BarWidget {
     }
 
     if (changed) {
-      if (root.modelState.timer.status === Model.STATUS_STOPPED) {
+      if (key === "continuousMode" && root.modelState.timer.status === Model.STATUS_RUNNING) {
+      if (clean.continuousMode) {
+        root.modelState.timer.startMs = Date.now() - (root.modelState.timer.elapsedSec || 0) * 1000
+      } else {
+        var dSec = Model.phaseDurationSec(root.modelState.timer.phase, clean)
+        root.modelState.timer.phaseDurationSec = dSec
+        root.modelState.timer.remainingSec = dSec
+        root.modelState.timer.deadlineMs = Date.now() + dSec * 1000
+      }
+    }
+    if (root.modelState.timer.status === Model.STATUS_STOPPED) {
         var dur = Model.phaseDurationSec(root.modelState.timer.phase, s)
         root.modelState.timer.remainingSec = dur
         root.modelState.timer.phaseDurationSec = dur
@@ -244,7 +266,23 @@ BarWidget {
   }
 
   function scheduleNextTick() {
-    if (!root.isRunning || root.deadlineMs <= 0) {
+    if (!root.isRunning) {
+      tickTimer.stop()
+      return
+    }
+    if (root.isContinuous) {
+      if (root.startMs <= 0) {
+        tickTimer.stop()
+        return
+      }
+      var msElapsed = Math.max(0, Date.now() - root.startMs)
+      var nextSec = Math.floor(msElapsed / 1000) + 1
+      var delayC = Math.round((nextSec * 1000 - msElapsed) + 30)
+      tickTimer.interval = Math.max(30, Math.min(1150, delayC))
+      tickTimer.restart()
+      return
+    }
+    if (root.deadlineMs <= 0) {
       tickTimer.stop()
       return
     }
@@ -266,6 +304,18 @@ BarWidget {
   function onTick() {
     if (root.modelState.timer.status !== Model.STATUS_RUNNING) {
       tickTimer.stop()
+      return
+    }
+    if (root.isContinuous) {
+      var el = Model.elapsedFromStart(root.modelState.timer.startMs)
+      if (el !== root.elapsedSec) {
+        root.elapsedSec = el
+        root.modelState.timer.elapsedSec = el
+        if (ipc.enabled && root.cfg.tickEnabled && !root.cfg.soundMuted && !alarmMuteTimer.running) {
+          root.playTickAudio()
+        }
+      }
+      root.scheduleNextTick()
       return
     }
     var rem = Model.remainingFromDeadline(root.modelState.timer.deadlineMs)
@@ -421,6 +471,16 @@ BarWidget {
     var clean = Model.sanitizeSettings(candidate)
     root.modelState.settings = clean
 
+    if (key === "continuousMode" && root.modelState.timer.status === Model.STATUS_RUNNING) {
+      if (clean.continuousMode) {
+        root.modelState.timer.startMs = Date.now() - (root.modelState.timer.elapsedSec || 0) * 1000
+      } else {
+        var dSec = Model.phaseDurationSec(root.modelState.timer.phase, clean)
+        root.modelState.timer.phaseDurationSec = dSec
+        root.modelState.timer.remainingSec = dSec
+        root.modelState.timer.deadlineMs = Date.now() + dSec * 1000
+      }
+    }
     if (root.modelState.timer.status === Model.STATUS_STOPPED) {
       if ((key === "workSec" && root.modelState.timer.phase === Model.PHASE_WORK)
         || (key === "shortBreakSec" && root.modelState.timer.phase === Model.PHASE_SHORT_BREAK)

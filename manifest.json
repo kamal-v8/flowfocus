@@ -30,6 +30,7 @@
       "autoStartBreaks": false,
       "autoStartWork": false,
       "continueOnPhaseSwitch": true,
+      "continuousMode": false,
       "notificationsEnabled": true,
       "showBarRing": true,
       "showBarTimeWhenIdle": false,
@@ -97,6 +98,11 @@
         "key": "continueOnPhaseSwitch",
         "type": "bool",
         "label": "Keep running when switching phase"
+      },
+      {
+        "key": "continuousMode",
+        "type": "bool",
+        "label": "Continuous mode (stopwatch)"
       },
       {
         "key": "notificationsEnabled",

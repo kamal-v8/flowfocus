@@ -20,6 +20,7 @@ Panel {
   readonly property var ff: focusflow
   readonly property var cfg: ff ? ff.cfg : Model.defaultSettings()
   readonly property string phase: ff ? ff.phase : Model.PHASE_WORK
+  readonly property bool isContinuous: ff ? ff.isContinuous : false
   readonly property bool isRunning: ff ? ff.isRunning : false
   readonly property bool isPaused: ff ? ff.isPaused : false
   readonly property bool isStopped: ff ? ff.isStopped : true
@@ -75,6 +76,7 @@ Panel {
 
   function phaseShortTag() {
     if (root.isPaused) return "PAUSED"
+    if (root.isContinuous) return "FLOW"
     if (root.phase === Model.PHASE_WORK) return "FOCUS"
     if (root.phase === Model.PHASE_SHORT_BREAK) return "SHORT"
     return "LONG"
@@ -282,7 +284,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
             }
             PlainText {
-              text: root.isRunning ? "LIVE" : (root.isPaused ? "PAUSED" : "READY")
+              text: root.isRunning ? (root.isContinuous ? "FLOW" : "LIVE") : (root.isPaused ? "PAUSED" : "READY")
               color: root.isPaused ? Commons.Color.urgent : (root.isRunning ? root.phaseColor : root.dimText)
               font.pixelSize: Math.max(9, Style.font.caption - 1)
               font.bold: true
@@ -437,9 +439,11 @@ Panel {
             PlainText {
               visible: root.cfg.showDialDetails !== false
               anchors.horizontalCenter: parent.horizontalCenter
-              text: root.isRunning
-                ? ("→ " + Model.formatClockTime(root.ff ? root.ff.deadlineMs : 0))
-                : (Math.round(root.phaseDurationSec / 60) + " MIN")
+              text: root.isContinuous
+                ? "STOPWATCH"
+                : (root.isRunning
+                    ? ("→ " + Model.formatClockTime(root.ff ? root.ff.deadlineMs : 0))
+                    : (Math.round(root.phaseDurationSec / 60) + " MIN"))
               color: root.dimText
               font.pixelSize: Math.max(9, Style.font.caption - 1)
               font.letterSpacing: 0.6
@@ -553,7 +557,7 @@ Panel {
 
             Button {
               id: playBtn
-              width: Math.max(Style.space(96), parent.width - resetBtn.width - skipBtn.width - parent.spacing * 2)
+              width: Math.max(Style.space(96), parent.width - resetBtn.width - (skipBtn.visible ? skipBtn.width + parent.spacing : 0) - parent.spacing)
               text: root.isRunning
                 ? "\u{F03E4}  Pause"
                 : (root.isPaused ? "\u{F040A}  Resume" : "\u{F040A}  Start")
@@ -570,6 +574,7 @@ Panel {
 
             Button {
               id: skipBtn
+              visible: !root.isContinuous
               text: "\u{F04AD}"
               foreground: root.dimText
               fontSize: Style.font.body
@@ -584,7 +589,7 @@ Panel {
           // 4. Quick Presets / Live ±min Nudges
           Row {
             id: presetRow
-            visible: root.cfg.showPresets !== false
+            visible: root.cfg.showPresets !== false && !root.isContinuous
             width: parent.width
             spacing: Style.space(4)
 
@@ -847,6 +852,13 @@ Panel {
               description: "Focus ↔ Break stays live"
               checked: root.cfg.continueOnPhaseSwitch !== false
               onClicked: if (root.ff) root.ff.applySetting("continueOnPhaseSwitch", !(root.cfg.continueOnPhaseSwitch !== false))
+            }
+            CompactToggle {
+              width: (parent.width - parent.columnSpacing) / 2
+              label: "Continuous mode"
+              description: "Stopwatch count-up, no reset"
+              checked: root.cfg.continuousMode === true
+              onClicked: if (root.ff) root.ff.applySetting("continuousMode", !(root.cfg.continuousMode === true))
             }
             CompactToggle {
               width: (parent.width - parent.columnSpacing) / 2
